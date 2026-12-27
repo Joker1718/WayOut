@@ -84,6 +84,7 @@ import app.wayout.engine.Announcements
 import app.wayout.engine.Cleanness
 import app.wayout.engine.Connections
 import app.wayout.engine.CoreManager
+import app.wayout.engine.Throttle
 import app.wayout.engine.DnsTest
 import app.wayout.engine.Engine
 import app.wayout.engine.GeoAssets
@@ -12790,10 +12791,54 @@ class MainActivity : Activity() {
             jitterTile.text = "-"
             lastState = SpeedTest.State()
             gauge.setState(lastState)
+            noteView.setOnClickListener(null)
             gauge.contentDescription = L10n.t("Speed gauge. Ready.")
             startButton.text = L10n.t("▶  Start Test")
             startButton.contentDescription = L10n.t("Start speed test")
         }
+        /**
+         * Throttle verdict line, evidence-first: the numbers behind
+         * the claim, never a bare label. A suspected throttle offers
+         * the same Next exit road the main-screen pill uses — the
+         * user taps, nothing switches on its own. English literals
+         * go through L10n, which passes unmapped strings through.
+         */
+        fun renderThrottle(v: Throttle.Verdict) {
+            val parts = ArrayList<String>()
+            if (v.downloadSuspected) {
+                parts.add(
+                    L10n.t("Download throttling suspected: burst ") + formatSpeed(v.downloadBurstMbps) +
+                        L10n.t(" then held near ") + formatSpeed(v.downloadPlateauMbps) + ".",
+                )
+            }
+            if (v.uploadSuspected) {
+                parts.add(
+                    L10n.t("Upload throttling suspected: burst ") + formatSpeed(v.uploadBurstMbps) +
+                        L10n.t(" then held near ") + formatSpeed(v.uploadPlateauMbps) + ".",
+                )
+            }
+            if (parts.isEmpty()) {
+                parts.add(
+                    L10n.t(
+                        if (v.anyMeasured) "No throttle signature."
+                        else "Too little data to judge throttling. Run a bigger test.",
+                    ),
+                )
+            }
+            if (v.latencyInflation >= Throttle.LATENCY_INFLATION) {
+                parts.add(
+                    L10n.t("Latency under load rose ") +
+                        String.format(Locale.US, "%.1f", v.latencyInflation) + "×.",
+                )
+            }
+            val canSwitch = v.anySuspected && Engine.phase == Engine.Phase.CONNECTED
+            if (canSwitch) parts.add(L10n.t("Tap to switch exit."))
+            noteView.text = parts.joinToString(" ")
+            noteView.setOnClickListener {
+                if (canSwitch) Engine.nextExit()
+            }
+        }
+
         var firstRender = true
         fun render(state: SpeedTest.State) {
             lastState = state
@@ -12852,6 +12897,13 @@ class MainActivity : Activity() {
                 else -> "Start speed test"
             })
             if (state.error.isNotEmpty()) noteView.text = L10n.t(state.error)
+            if (state.phase == SpeedTest.Phase.DONE && state.throttle != null) {
+                renderThrottle(state.throttle)
+            } else {
+                // A new run takes the note line back; a stale tap
+                // handler must never outlive its verdict.
+                noteView.setOnClickListener(null)
+            }
         }
 
         startButton.setOnClickListener {

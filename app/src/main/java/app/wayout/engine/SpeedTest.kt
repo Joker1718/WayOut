@@ -145,6 +145,10 @@ object SpeedTest {
         val serverColo: String = "",
         val serverSponsor: String = "",
         val error: String = "",
+        // Evidence-only throttle verdict over the phase samples,
+        // computed once when both load phases have landed. The
+        // sheet renders it; nothing switches on its own.
+        val throttle: Throttle.Verdict? = null,
     )
 
     // Iran data-frugal shape, named adaptations above. Upload
@@ -436,22 +440,30 @@ object SpeedTest {
             state = state.copy(latencyMs = latency, jitterMs = jitter)
 
             state = state.copy(phase = Phase.DOWNLOAD, progress = 0f, speedBps = 0.0)
-            val download = measureLoad(target, upload = false) { conn, counter ->
+            val downloadRun = measureLoad(target, upload = false) { conn, counter ->
                 downloadWorker(conn, target.downloadUrl, counter)
             }
             checkAlive()
-            if (download <= 0) throw Blocked()
-            state = state.copy(downloadBps = download)
+            if (downloadRun.stableBps <= 0) throw Blocked()
+            state = state.copy(downloadBps = downloadRun.stableBps)
 
             state = state.copy(phase = Phase.UPLOAD, progress = 0f, speedBps = 0.0)
-            val upload = measureLoad(target, upload = true) { conn, counter ->
+            val uploadRun = measureLoad(target, upload = true) { conn, counter ->
                 uploadWorker(conn, target.uploadUrl, counter)
             }
             checkAlive()
             // An empty upload is a failed test said plainly,
             // never a DONE sheet with a blank upload tile.
-            if (upload <= 0) throw Blocked()
-            state = state.copy(uploadBps = upload)
+            if (uploadRun.stableBps <= 0) throw Blocked()
+            state = state.copy(
+                uploadBps = uploadRun.stableBps,
+                throttle = Throttle.analyze(
+                    downloadRun.samples,
+                    uploadRun.samples,
+                    state.latencyMs,
+                    downloadRun.loadedRtts,
+                ),
+            )
         }
 
         private fun checkAlive() {
@@ -724,11 +736,23 @@ object SpeedTest {
             fun capReached(): Boolean = actual.get() >= capBytes
         }
 
+        /**
+         * One load phase's outcome: the stable speed the tile shows,
+         * the raw (timeMs, cumulativeMeasuredBytes) samples the
+         * throttle classifier reads, and the latency probes measured
+         * beside the load (shaper-queueing evidence).
+         */
+        private class LoadRun(
+            val stableBps: Double,
+            val samples: List<Pair<Long, Long>>,
+            val loadedRtts: List<Double>,
+        )
+
         private fun measureLoad(
             target: Target,
             upload: Boolean,
             worker: (Conn, PhaseCounter) -> Unit,
-        ): Double {
+        ): LoadRun {
             // Download grace: buffers fill first, counting
             // starts after, so the fill spike never enters a
             // sample. Upload grace is zero and its measured
@@ -811,6 +835,11 @@ object SpeedTest {
             // Loaded latency probe beside the load. Bettbox probes
             // every 400 ms; the Iran shape probes every
             // LOADED_INTERVAL_MS so the probe stays light.
+            // Loaded latency probes, collected for the throttle
+            // verdict: shapers and rate limiters inflate latency
+            // under load (queueing at the policer) while they clamp
+            // throughput. Report-only evidence, never a trigger.
+            val loadedRtts = java.util.concurrent.ConcurrentLinkedQueue<Double>()
             val probe = thread(name = "wayout-speedtest-probe", isDaemon = true) {
                 var conn: Conn? = null
                 try {
@@ -818,7 +847,8 @@ object SpeedTest {
                         Thread.sleep(LOADED_INTERVAL_MS)
                         try {
                             val open = conn ?: openPhase(target.latencyUrl).also { conn = it }
-                            open.latencyOnce(target.latencyUrl)
+                            val (rtt, code) = open.latencyOnce(target.latencyUrl)
+                            if (code == 200) loadedRtts.add(rtt)
                         } catch (e: Exception) {
                             conn?.let { phaseConns.remove(it) }
                             runCatching { conn?.close() }
@@ -909,7 +939,7 @@ object SpeedTest {
                 phaseConns.clear()
             }
             val stable = stableSpeed(samples)
-            if (stable > 0) return stable
+            if (stable > 0) return LoadRun(stable, samples, loadedRtts.toList())
             // No measured samples (cap inside download grace,
             // or no upload acknowledgement landed): claimed
             // bytes over elapsed phase time stands as an
@@ -920,7 +950,7 @@ object SpeedTest {
             // having carried that upload.
             val elapsedSec =
                 ((System.nanoTime() - phaseStart) / 1_000_000L).coerceAtLeast(1L) / 1000.0
-            return counter.actualBytes() * 8.0 / elapsedSec
+            return LoadRun(counter.actualBytes() * 8.0 / elapsedSec, samples, loadedRtts.toList())
         }
 
         private fun downloadWorker(conn: Conn, url: String, counter: PhaseCounter) {
